@@ -22,7 +22,31 @@ Complete installation guide for running Griddle Monitor on a Raspberry Pi with a
 
 ---
 
-## Installation
+## Quick Install (Recommended)
+
+```bash
+sudo apt-get install -y git
+git clone https://github.com/lucapinello/griddle-monitor.git
+cd griddle-monitor
+./install.sh
+```
+
+The installer:
+
+1. Creates a virtual environment in `venv/`
+2. Installs the right dependencies for your Python version
+3. Offers to run the `tinytuya wizard` if `devices.json` is missing
+4. Installs and starts the systemd service for your user and install path, so the app starts on every boot
+
+When it finishes it prints the address to open, `http://<raspberry-pi-ip>:5001`.
+
+It is safe to run again, for example after `git pull` to update. Use `./install.sh --no-service` to skip the systemd service.
+
+If `apt` fails with 404 errors on Raspbian Buster, apply Step 1 below first. The remaining steps are the manual equivalent of the installer.
+
+---
+
+## Manual Installation
 
 ### Step 1: Fix Apt Repositories (Buster Only)
 

@@ -5,7 +5,7 @@ Real-time temperature monitoring web app for ZFX-WT01/WT02 devices.
 """
 
 from flask import Flask, render_template
-from flask_socketio import SocketIO
+from flask_socketio import SocketIO, emit
 import tinytuya
 import threading
 import time
@@ -28,12 +28,16 @@ DEVICE_PROFILES = {
         'name': 'ZFX-WT01 (K-type thermocouple)',
         'temp_divisor': 1,      # Temperature returned directly
         'humidity_divisor': 10,
+        # No humidity sensor: on the WT01, DP 102 tracks the temperature
+        # in Fahrenheit, so it must not be shown as humidity
+        'has_humidity': False,
         'default_version': 3.5,
     },
     'wt02': {
         'name': 'ZFX-WT02 (NTC thermistor)',
         'temp_divisor': 10,     # Temperature * 10
         'humidity_divisor': 10,
+        'has_humidity': True,
         'default_version': 3.4,
     },
 }
@@ -225,34 +229,37 @@ temperature_history = deque(maxlen=MAX_HISTORY)
 # Polling control
 polling_active = True
 consecutive_errors = 0
+bad_readings = 0
 scan_in_progress = False
+scan_lock = threading.Lock()
 
 
 def discover_device_ip():
     """Scan network to find device IP by device ID."""
     global device_ip, scan_in_progress
 
-    if scan_in_progress:
-        return device_ip  # Don't start another scan
+    if not scan_lock.acquire(blocking=False):
+        # Another thread is already scanning: wait for it and use its result
+        with scan_lock:
+            return device_ip
 
     scan_in_progress = True
-    print(f"Scanning network for device {DEVICE_ID}...")
-
     try:
+        print(f"Scanning network for device {DEVICE_ID}...")
         devices = tinytuya.deviceScan(verbose=False, maxretry=2)
         for ip, info in devices.items():
             if info.get('gwId') == DEVICE_ID:
                 device_ip = ip
                 print(f"Found device at {ip}")
-                scan_in_progress = False
                 return ip
         print("Device not found in scan")
-        scan_in_progress = False
         return None
     except Exception as e:
         print(f"Scan error: {e}")
-        scan_in_progress = False
         return None
+    finally:
+        scan_in_progress = False
+        scan_lock.release()
 
 
 def celsius_to_fahrenheit(celsius):
@@ -312,52 +319,81 @@ def get_device_status():
     return status
 
 
+def is_number(value):
+    """True for real numeric readings (bool is not a reading)."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def poll_once():
+    """Read the device once and emit the result to all clients."""
+    global bad_readings
+
+    status = get_device_status()
+
+    # If scanning, emit scanning state and skip
+    if status.get('scanning'):
+        socketio.emit('temperature_update', {
+            'scanning': True,
+            'timestamp': datetime.now().strftime('%H:%M:%S')
+        })
+        return
+
+    if 'dps' not in status:
+        socketio.emit('temperature_update', {
+            'error': status.get('Error', 'Unknown error'),
+            'timestamp': datetime.now().strftime('%H:%M:%S')
+        })
+        return
+
+    dps = status['dps']
+    raw_temp = dps.get('101')
+    if not is_number(raw_temp):
+        # Partial or malformed answer: never report it as 0 degrees.
+        # Skip a stray one, flag an error if it keeps happening.
+        bad_readings += 1
+        if bad_readings >= 3:
+            socketio.emit('temperature_update', {
+                'error': 'No temperature in device response',
+                'timestamp': datetime.now().strftime('%H:%M:%S')
+            })
+        return
+    bad_readings = 0
+
+    # Use device profile for correct divisors
+    temp_c = raw_temp / DEVICE_PROFILE['temp_divisor']
+    temp_f = celsius_to_fahrenheit(temp_c)
+    has_humidity = DEVICE_PROFILE.get('has_humidity', True)
+    raw_humidity = dps.get('102')
+    if has_humidity and is_number(raw_humidity):
+        humidity = raw_humidity / DEVICE_PROFILE['humidity_divisor']
+    else:
+        has_humidity = False
+        humidity = 0
+
+    reading = {
+        'temp_f': round(temp_f, 1),
+        'temp_c': round(temp_c, 1),
+        'humidity': round(humidity, 1),
+        'has_humidity': has_humidity,
+    }
+    timestamp = datetime.now().strftime('%H:%M')
+
+    # Store in history
+    temperature_history.append(dict(reading, time=timestamp))
+
+    # Emit to all connected clients
+    socketio.emit('temperature_update', dict(reading, timestamp=timestamp))
+
+
 def poll_temperature():
     """Background thread to poll temperature and emit updates."""
-    global polling_active
-
     while polling_active:
-        status = get_device_status()
-
-        # If scanning, emit scanning state and skip
-        if status.get('scanning'):
-            socketio.emit('temperature_update', {
-                'scanning': True,
-                'timestamp': datetime.now().strftime('%H:%M:%S')
-            })
-            time.sleep(2)
-            continue
-
-        if 'dps' in status:
-            dps = status['dps']
-            # Use device profile for correct divisors
-            temp_c = dps.get('101', 0) / DEVICE_PROFILE['temp_divisor']
-            temp_f = celsius_to_fahrenheit(temp_c)
-            humidity = dps.get('102', 0) / DEVICE_PROFILE['humidity_divisor']
-
-            timestamp = datetime.now().strftime('%H:%M')
-
-            # Store in history
-            temperature_history.append({
-                'time': timestamp,
-                'temp_f': round(temp_f, 1),
-                'temp_c': round(temp_c, 1),
-                'humidity': round(humidity, 1)
-            })
-
-            # Emit to all connected clients
-            socketio.emit('temperature_update', {
-                'temp_f': round(temp_f, 1),
-                'temp_c': round(temp_c, 1),
-                'humidity': round(humidity, 1),
-                'timestamp': timestamp
-            })
-        else:
-            # Emit error state
-            socketio.emit('temperature_update', {
-                'error': status.get('Error', 'Unknown error'),
-                'timestamp': datetime.now().strftime('%H:%M:%S')
-            })
+        try:
+            poll_once()
+        except Exception as e:
+            # Never let one bad reading kill the polling thread: the web
+            # server would keep running with a frozen page
+            print(f"Polling error: {e!r}")
 
         # Poll every 2s when healthy; back off (up to 30s) while failing so
         # an unreachable device is not hammered with connections and scans
@@ -373,8 +409,8 @@ def index():
 @socketio.on('connect')
 def handle_connect():
     """Handle client connection - send history."""
-    # Send temperature history to new client
-    socketio.emit('history', list(temperature_history))
+    # Send temperature history to the connecting client only
+    emit('history', list(temperature_history))
 
 
 @socketio.on('disconnect')
@@ -386,14 +422,14 @@ def handle_disconnect():
 @socketio.on('rescan')
 def handle_rescan():
     """Handle rescan request from client."""
-    global device_ip
     print("Rescan requested by client...")
-    device_ip = None
+    # Keep the current IP while scanning: a scan that misses the device
+    # must not throw away an address that works
     new_ip = discover_device_ip()
     if new_ip:
-        socketio.emit('rescan_result', {'success': True, 'ip': new_ip})
+        emit('rescan_result', {'success': True, 'ip': new_ip})
     else:
-        socketio.emit('rescan_result', {'success': False, 'error': 'Device not found'})
+        emit('rescan_result', {'success': False, 'error': 'Device not found'})
 
 
 def start_polling():

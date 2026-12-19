@@ -1,5 +1,5 @@
 // Griddle Monitor - Frontend Logic
-// v2.4 - NoSleep + iOS audio fix
+// v2.5 - history reset on reconnect, notification and rescan fixes
 
 // WebSocket connection
 const socket = io();
@@ -137,6 +137,9 @@ function handleUserInteraction() {
     // Enable NoSleep on first interaction
     enableNoSleep();
 
+    // Ask for notification permission (browsers require a user gesture)
+    requestNotificationPermission();
+
     // Unlock audio
     unlockAudio();
 }
@@ -226,15 +229,26 @@ document.addEventListener('DOMContentLoaded', () => {
     initAlarmControls();
     initRescanButton();
     initNotificationDismiss();
-    requestNotificationPermission();
     initNoSleep();  // NoSleep is enabled on first user interaction
     setupAudioUnlock();
 });
 
-// Request notification permission
+// Browser notifications only exist on secure pages (HTTPS or localhost).
+// Over plain http://<pi-ip>:5001 the alarm sound and the on-page banner
+// are the alarm; this is an extra where the browser allows it.
+function notificationsAvailable() {
+    return 'Notification' in window && window.isSecureContext;
+}
+
+// Request notification permission - call from a user interaction
 function requestNotificationPermission() {
-    if ('Notification' in window && Notification.permission === 'default') {
-        Notification.requestPermission();
+    try {
+        if (notificationsAvailable() && Notification.permission === 'default') {
+            const result = Notification.requestPermission();
+            if (result && result.catch) result.catch(() => {});
+        }
+    } catch (e) {
+        console.log('Notification permission request failed:', e);
     }
 }
 
@@ -303,6 +317,7 @@ function initChart() {
 }
 
 // Initialize rescan button
+let rescanTimeout = null;
 function initRescanButton() {
     const btn = document.getElementById('rescan-btn');
     btn.addEventListener('click', () => {
@@ -310,6 +325,14 @@ function initRescanButton() {
         btn.classList.add('scanning');
         btn.disabled = true;
         socket.emit('rescan');
+
+        // Never leave the button stuck if the answer does not arrive
+        clearTimeout(rescanTimeout);
+        rescanTimeout = setTimeout(() => {
+            btn.textContent = 'Rescan Network';
+            btn.classList.remove('scanning');
+            btn.disabled = false;
+        }, 30000);
     });
 }
 
@@ -403,7 +426,10 @@ socket.on('disconnect', () => {
 });
 
 socket.on('history', (history) => {
-    // Load historical data into chart
+    // The server sends the full history on every (re)connect, so replace
+    // what we have instead of appending to it
+    chartData.labels = [];
+    chartData.datasets[0].data = [];
     history.forEach(point => {
         chartData.labels.push(point.time);
         chartData.datasets[0].data.push(point.temp_f);
@@ -420,6 +446,7 @@ socket.on('history', (history) => {
 
 socket.on('rescan_result', (data) => {
     const btn = document.getElementById('rescan-btn');
+    clearTimeout(rescanTimeout);
     btn.classList.remove('scanning');
     btn.disabled = false;
 
@@ -465,7 +492,12 @@ socket.on('temperature_update', (data) => {
     // Update display
     document.getElementById('current-temp').textContent = data.temp_f.toFixed(1);
     document.getElementById('current-temp-c').textContent = data.temp_c.toFixed(1);
-    document.getElementById('current-humidity').textContent = data.humidity.toFixed(1);
+    // Probes without a humidity sensor (WT01) hide the humidity line
+    const showHumidity = data.has_humidity !== false && typeof data.humidity === 'number';
+    document.getElementById('humidity-row').style.display = showHumidity ? '' : 'none';
+    if (showHumidity) {
+        document.getElementById('current-humidity').textContent = data.humidity.toFixed(1);
+    }
     document.getElementById('last-update').textContent = data.timestamp;
 
     // Update chart
@@ -797,12 +829,16 @@ async function playAlarmSound(type) {
 
 // Show browser notification
 function showNotification(message) {
-    if ('Notification' in window && Notification.permission === 'granted') {
-        new Notification('Griddle Monitor', {
-            body: message,
-            icon: '/static/icon.png',
-            requireInteraction: true
-        });
+    try {
+        if (notificationsAvailable() && Notification.permission === 'granted') {
+            new Notification('Griddle Monitor', {
+                body: message,
+                requireInteraction: true
+            });
+        }
+    } catch (e) {
+        // Some mobile browsers only allow notifications from a service worker
+        console.log('Browser notification failed:', e);
     }
 }
 

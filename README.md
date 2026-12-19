@@ -53,6 +53,18 @@ python app.py
 
 Open http://localhost:5001 in your browser (or http://YOUR_IP:5001 from phone/tablet).
 
+### Raspberry Pi (one command)
+
+On a Raspberry Pi, the installer sets up everything, including auto-start on boot:
+
+```bash
+git clone https://github.com/lucapinello/griddle-monitor.git
+cd griddle-monitor
+./install.sh
+```
+
+See [RASPBERRY_PI.md](RASPBERRY_PI.md) for details and troubleshooting.
+
 ---
 
 ## First-Time Tuya Setup
@@ -235,6 +247,7 @@ All optional - the app works without any of these:
 ```
 griddle-monitor/
 ├── app.py                    # Flask backend
+├── install.sh                # One-command installer (Raspberry Pi)
 ├── requirements.txt          # Python 3.8+ dependencies
 ├── requirements-rpi.txt      # Python 3.7 dependencies
 ├── devices.json              # Your device credentials (generated)
