@@ -271,8 +271,10 @@ def get_device_status():
     if not device_ip:
         discover_device_ip()
         if not device_ip:
+            consecutive_errors += 1
             return {'Error': 'Device not found on network'}
 
+    device = None
     try:
         device = tinytuya.Device(
             dev_id=DEVICE_ID,
@@ -281,27 +283,33 @@ def get_device_status():
             version=VERSION
         )
         device.set_socketTimeout(3)
-        status = device.status()
-
-        # Check for connection errors
-        if 'Error' in status and '901' in str(status.get('Err', '')):
-            consecutive_errors += 1
-            if consecutive_errors >= 3:
-                print("Multiple connection failures, re-scanning network...")
-                device_ip = None
-                consecutive_errors = 0
-                discover_device_ip()
-        else:
-            consecutive_errors = 0
-
-        return status
+        # Fail fast: the poll loop does its own retrying with backoff
+        device.set_socketRetryLimit(1)
+        status = device.status() or {'Error': 'No response from device'}
     except Exception as e:
-        consecutive_errors += 1
-        if consecutive_errors >= 3:
-            print("Multiple connection failures, re-scanning network...")
-            device_ip = None
-            consecutive_errors = 0
-        return {'Error': str(e)}
+        status = {'Error': str(e)}
+    finally:
+        # Always release the socket: these probes accept very few
+        # simultaneous local connections
+        if device is not None:
+            try:
+                device.close()
+            except Exception:
+                pass
+
+    if 'dps' in status:
+        consecutive_errors = 0
+        return status
+
+    consecutive_errors += 1
+    if consecutive_errors == 1 or consecutive_errors % 10 == 0:
+        print(f"Device read failed ({consecutive_errors} in a row): "
+              f"{status.get('Error', status)}")
+    # The device may have changed IP: re-scan now and then, not constantly
+    if consecutive_errors % 10 == 0:
+        device_ip = None
+
+    return status
 
 
 def poll_temperature():
@@ -351,7 +359,9 @@ def poll_temperature():
                 'timestamp': datetime.now().strftime('%H:%M:%S')
             })
 
-        time.sleep(2)
+        # Poll every 2s when healthy; back off (up to 30s) while failing so
+        # an unreachable device is not hammered with connections and scans
+        time.sleep(min(30, 2 * (1 + consecutive_errors)))
 
 
 @app.route('/')
@@ -406,4 +416,7 @@ if __name__ == '__main__':
     else:
         print("Warning: Device not found, will retry during polling")
     start_polling()
-    socketio.run(app, host='0.0.0.0', port=5001, debug=True, allow_unsafe_werkzeug=True)
+    # debug must stay off: the reloader forks a second process that also
+    # polls, so two pollers fight over the device (and the debugger console
+    # would be exposed to the whole LAN)
+    socketio.run(app, host='0.0.0.0', port=5001, debug=False, allow_unsafe_werkzeug=True)
